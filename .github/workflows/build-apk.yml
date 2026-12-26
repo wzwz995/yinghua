@@ -40,7 +40,6 @@ jobs:
               ZIP_FILE="$(printf '%s\n' "$ZIP_LIST" | head -n 1)"
             else
               echo "ERROR: Cannot uniquely identify the project ZIP."
-              echo "Please keep the complete offline project ZIP in the repository."
               echo "ZIP files found:"
               printf '%s\n' "$ZIP_LIST"
               exit 1
@@ -63,8 +62,7 @@ jobs:
           fi
 
           if [ -z "$PROJECT_FILE" ]; then
-            echo "ERROR: app/build.gradle or app/build.gradle.kts not found."
-            echo "Extracted file list:"
+            echo "ERROR: Android app Gradle file not found."
             find "$EXTRACT_DIR" -maxdepth 5 -type f | head -n 100
             exit 1
           fi
@@ -107,11 +105,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "Checking project files..."
-
           if [ ! -f "settings.gradle" ] && \
              [ ! -f "settings.gradle.kts" ]; then
-            echo "ERROR: settings.gradle or settings.gradle.kts not found."
+            echo "ERROR: settings.gradle not found."
             exit 1
           fi
 
@@ -126,9 +122,33 @@ jobs:
             exit 1
           fi
 
-          echo "Project structure looks OK."
-          echo "Project files:"
-          find app/src/main -maxdepth 4 -type f | head -n 80
+          echo "Android project structure OK."
+
+      - name: Fix Kotlin duplicate dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/kotlin-fix.gradle" <<'EOF'
+          allprojects {
+              configurations.configureEach {
+                  resolutionStrategy.eachDependency { details ->
+                      if (details.requested.group == "org.jetbrains.kotlin" &&
+                          details.requested.name in [
+                              "kotlin-stdlib",
+                              "kotlin-stdlib-common",
+                              "kotlin-stdlib-jdk7",
+                              "kotlin-stdlib-jdk8"
+                          ]) {
+                          details.useVersion("1.8.22")
+                          details.because("Align Kotlin standard library versions to prevent duplicate classes")
+                      }
+                  }
+              }
+          }
+          EOF
+
+          echo "Kotlin dependency alignment script created."
 
       - name: Build Sakura Station APK
         shell: bash
@@ -136,7 +156,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          gradle --no-daemon --stacktrace assembleDebug
+          gradle \
+            --no-daemon \
+            --stacktrace \
+            -I "$RUNNER_TEMP/kotlin-fix.gradle" \
+            assembleDebug
 
       - name: Verify APK
         shell: bash
@@ -154,16 +178,14 @@ jobs:
 
           echo "APK found: $APK_FILE"
 
-          echo "Checking APK archive..."
           unzip -tq "$APK_FILE"
 
-          echo "Checking APK signature..."
           APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
 
           if [ -x "$APKSIGNER" ]; then
             "$APKSIGNER" verify --verbose "$APK_FILE"
           else
-            echo "WARNING: apksigner not found; signature check skipped."
+            echo "WARNING: apksigner not found."
           fi
 
           echo "APK verification completed."
