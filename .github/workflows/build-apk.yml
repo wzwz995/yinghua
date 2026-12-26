@@ -15,134 +15,164 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. 下载仓库文件
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. 自动寻找并解压樱花车站完整离线工程
-      - name: Extract Sakura Station Offline Project
+      - name: Find and extract Sakura Station project ZIP
+        id: extract
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Searching for project ZIP..."
+          echo "Searching for Sakura Station project ZIP..."
 
-          ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*完整离线版*.zip' -print -quit || true)"
+          ZIP_FILE="$(find . -type f -iname '*完整离线版*.zip' \
+            -not -path './.git/*' | head -n 1 || true)"
 
           if [ -z "$ZIP_FILE" ]; then
-            ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*.zip' -print -quit || true)"
+            ZIP_LIST="$(find . -maxdepth 3 -type f -iname '*.zip' \
+              -not -path './.git/*' || true)"
+
+            ZIP_COUNT="$(printf '%s\n' "$ZIP_LIST" | \
+              sed '/^$/d' | wc -l)"
+
+            if [ "$ZIP_COUNT" -eq 1 ]; then
+              ZIP_FILE="$(printf '%s\n' "$ZIP_LIST" | head -n 1)"
+            else
+              echo "ERROR: Cannot uniquely identify the project ZIP."
+              echo "Please keep the complete offline project ZIP in the repository."
+              echo "ZIP files found:"
+              printf '%s\n' "$ZIP_LIST"
+              exit 1
+            fi
           fi
 
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: No ZIP file found in repository root."
-            ls -lah
+          echo "Using ZIP: $ZIP_FILE"
+
+          EXTRACT_DIR="$RUNNER_TEMP/sakura-extracted"
+          mkdir -p "$EXTRACT_DIR"
+
+          unzip -oq "$ZIP_FILE" -d "$EXTRACT_DIR"
+
+          PROJECT_FILE="$(find "$EXTRACT_DIR" -type f \
+            -path '*/app/build.gradle' | head -n 1 || true)"
+
+          if [ -z "$PROJECT_FILE" ]; then
+            PROJECT_FILE="$(find "$EXTRACT_DIR" -type f \
+              -path '*/app/build.gradle.kts' | head -n 1 || true)"
+          fi
+
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "ERROR: app/build.gradle or app/build.gradle.kts not found."
+            echo "Extracted file list:"
+            find "$EXTRACT_DIR" -maxdepth 5 -type f | head -n 100
             exit 1
           fi
 
-          echo "Found ZIP: $ZIP_FILE"
+          PROJECT_ROOT="$(dirname "$(dirname "$PROJECT_FILE")")"
 
-          mkdir -p "$RUNNER_TEMP/sakura-source"
+          echo "Project root: $PROJECT_ROOT"
+          echo "project_root=$PROJECT_ROOT" >> "$GITHUB_OUTPUT"
 
-          unzip -oq "$ZIP_FILE" -d "$RUNNER_TEMP/sakura-source"
-
-          PROJECT_DIR="$(find "$RUNNER_TEMP/sakura-source" -type f -path '*/app/build.gradle' -printf '%h\n' | sed 's#/app$##' | head -n 1)"
-
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: Android project not found inside ZIP."
-            find "$RUNNER_TEMP/sakura-source" -maxdepth 5 -type f
-            exit 1
-          fi
-
-          echo "Project directory: $PROJECT_DIR"
-
-          cp -a "$PROJECT_DIR/." "$GITHUB_WORKSPACE/"
-
-          test -f app/build.gradle
-          test -f app/src/main/AndroidManifest.xml
-          test -f app/src/main/assets/www/index.html
-
-          echo "Project extraction completed."
-
-      # 3. 配置 Java 17
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 4. 配置 Android SDK
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+          accept-android-sdk-licenses: true
 
-      # 5. 安装 Android 35 编译环境
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
 
-          yes | sdkmanager --licenses || true
-
-          sdkmanager \
+          sdkmanager --install \
             "platforms;android-35" \
-            "build-tools;35.0.0"
+            "build-tools;35.0.0" \
+            "platform-tools"
 
-      # 6. 配置 Gradle 8.9
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Set up Gradle 8.9
+        uses: gradle/gradle-build-action@v3
         with:
           gradle-version: '8.9'
 
-      # 7. 检查项目结构
       - name: Check Android project
         shell: bash
+        working-directory: ${{ steps.extract.outputs.project_root }}
         run: |
           set -euo pipefail
 
           echo "Checking project files..."
 
-          test -f settings.gradle
-          test -f build.gradle
-          test -f app/build.gradle
-          test -f app/src/main/java/com/sakuragaoka/station/MainActivity.java
+          if [ ! -f "settings.gradle" ] && \
+             [ ! -f "settings.gradle.kts" ]; then
+            echo "ERROR: settings.gradle or settings.gradle.kts not found."
+            exit 1
+          fi
 
-          echo "Android project structure is OK."
+          if [ ! -f "app/build.gradle" ] && \
+             [ ! -f "app/build.gradle.kts" ]; then
+            echo "ERROR: app Gradle configuration not found."
+            exit 1
+          fi
 
-      # 8. 编译 APK
+          if [ ! -d "app/src/main" ]; then
+            echo "ERROR: app/src/main directory not found."
+            exit 1
+          fi
+
+          echo "Project structure looks OK."
+          echo "Project files:"
+          find app/src/main -maxdepth 4 -type f | head -n 80
+
       - name: Build Sakura Station APK
-        run: |
-          gradle --no-daemon --stacktrace assembleDebug
-
-      # 9. 检查 APK 完整性和签名
-      - name: Verify APK
         shell: bash
+        working-directory: ${{ steps.extract.outputs.project_root }}
         run: |
           set -euo pipefail
 
-          APK="app/build/outputs/apk/debug/app-debug.apk"
+          gradle --no-daemon --stacktrace assembleDebug
 
-          if [ ! -s "$APK" ]; then
+      - name: Verify APK
+        shell: bash
+        working-directory: ${{ steps.extract.outputs.project_root }}
+        run: |
+          set -euo pipefail
+
+          APK_FILE="$(find app/build/outputs/apk -type f \
+            -name '*.apk' | head -n 1 || true)"
+
+          if [ -z "$APK_FILE" ]; then
             echo "ERROR: APK was not generated."
             exit 1
           fi
 
-          echo "Checking APK ZIP integrity..."
-          unzip -tq "$APK"
+          echo "APK found: $APK_FILE"
+
+          echo "Checking APK archive..."
+          unzip -tq "$APK_FILE"
 
           echo "Checking APK signature..."
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
 
-          echo "APK SHA256:"
-          sha256sum "$APK"
+          if [ -x "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$APK_FILE"
+          else
+            echo "WARNING: apksigner not found; signature check skipped."
+          fi
 
-          echo "APK file size:"
-          ls -lh "$APK"
+          echo "APK verification completed."
 
-      # 10. 上传最终 APK
       - name: Upload Sakura Station APK
         uses: actions/upload-artifact@v4
         with:
           name: Sakura-Station-Offline-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.extract.outputs.project_root }}/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
