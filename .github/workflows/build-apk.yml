@@ -1,10 +1,11 @@
 
-name: Build Sakura Station APK
+name: Build Sakura Station Offline APK
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -14,29 +15,134 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
+      # 1. 下载仓库文件
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Java
+      # 2. 自动寻找并解压樱花车站完整离线工程
+      - name: Extract Sakura Station Offline Project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Searching for project ZIP..."
+
+          ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*完整离线版*.zip' -print -quit || true)"
+
+          if [ -z "$ZIP_FILE" ]; then
+            ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*.zip' -print -quit || true)"
+          fi
+
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: No ZIP file found in repository root."
+            ls -lah
+            exit 1
+          fi
+
+          echo "Found ZIP: $ZIP_FILE"
+
+          mkdir -p "$RUNNER_TEMP/sakura-source"
+
+          unzip -oq "$ZIP_FILE" -d "$RUNNER_TEMP/sakura-source"
+
+          PROJECT_DIR="$(find "$RUNNER_TEMP/sakura-source" -type f -path '*/app/build.gradle' -printf '%h\n' | sed 's#/app$##' | head -n 1)"
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Android project not found inside ZIP."
+            find "$RUNNER_TEMP/sakura-source" -maxdepth 5 -type f
+            exit 1
+          fi
+
+          echo "Project directory: $PROJECT_DIR"
+
+          cp -a "$PROJECT_DIR/." "$GITHUB_WORKSPACE/"
+
+          test -f app/build.gradle
+          test -f app/src/main/AndroidManifest.xml
+          test -f app/src/main/assets/www/index.html
+
+          echo "Project extraction completed."
+
+      # 3. 配置 Java 17
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Extract Android project
-        run: |
-          mkdir -p buildsrc
-          unzip -o "樱花车站-Android云端编译工程.zip" -d buildsrc
+      # 4. 配置 Android SDK
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
+      # 5. 安装 Android 35 编译环境
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | sdkmanager --licenses || true
+
+          sdkmanager \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      # 6. 配置 Gradle 8.9
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
-      - name: Build APK
-        working-directory: buildsrc
-        run: gradle --no-daemon assembleDebug
+      # 7. 检查项目结构
+      - name: Check Android project
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      - name: Upload APK
+          echo "Checking project files..."
+
+          test -f settings.gradle
+          test -f build.gradle
+          test -f app/build.gradle
+          test -f app/src/main/java/com/sakuragaoka/station/MainActivity.java
+
+          echo "Android project structure is OK."
+
+      # 8. 编译 APK
+      - name: Build Sakura Station APK
+        run: |
+          gradle --no-daemon --stacktrace assembleDebug
+
+      # 9. 检查 APK 完整性和签名
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK was not generated."
+            exit 1
+          fi
+
+          echo "Checking APK ZIP integrity..."
+          unzip -tq "$APK"
+
+          echo "Checking APK signature..."
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+
+          echo "APK SHA256:"
+          sha256sum "$APK"
+
+          echo "APK file size:"
+          ls -lh "$APK"
+
+      # 10. 上传最终 APK
+      - name: Upload Sakura Station APK
         uses: actions/upload-artifact@v4
         with:
-          name: Sakura-Station-APK
-          path: buildsrc/app/build/outputs/apk/debug/app-debug.apk
+          name: Sakura-Station-Offline-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
